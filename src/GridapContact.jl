@@ -1,0 +1,41 @@
+module GridapContact
+
+using Gridap
+using LinearAlgebra
+using SparseArrays
+
+include("assemblers/interface.jl")
+include("assemblers/facets.jl")
+include("assemblers/nitsche.jl")
+include("assemblers/mortar.jl")
+include("blocks.jl")
+include("systems.jl")
+
+export AbstractContactAssembler
+export contact_boundary, contact_interface, MortarContactGeometry, MortarOverlapQuadrature, MortarOverlapPair, MortarOverlapData, MortarSupermesh, MortarSupermeshData
+export OneToManyMortarContactGeometry, OneToManyMortarSupermesh, OneToManyMortarSupermeshData
+export mortar_contact_geometry, mortar_supermesh, mortar_supermesh_data, build_overlap_pairs, prepared_overlap_data, prepared_supermesh_data
+export planar_segment_overlap_pairs, planar_segment_supermesh_data
+export has_prepared_quadrature, validate_overlap_quadrature, validate_overlap_pair, validate_overlap_data
+export NitscheAssembler, NitscheParams, assemble_contact_matrix, assemble_contact_vector
+export assemble_contact_blocks, assemble_contact_block_vector
+export assemble_contact_tangent, assemble_contact_tangent_blocks
+export assemble_contact_residual, assemble_contact_residual_blocks
+export MortarAssembler, MortarParams, assemble_mortar_blocks
+export mortar_multiplier_space, mortar_multiplier_boundary, mortar_multiplier_interface, mortar_multiplier_geometry, mortar_multiplier_supermesh
+export assemble_augmented_mortar_blocks, assemble_augmented_mortar_matrix
+export assemble_augmented_mortar_residual, assemble_augmented_mortar_residual_blocks
+export assemble_mortar_mass_matrix, project_to_multiplier_space, evaluate_mortar_gap
+export update_mortar_multiplier
+export evaluate_mortar_contact_gap, project_contact_multiplier
+export update_mortar_contact_multiplier, mortar_contact_active_set, mortar_al_state, update_mortar_al_state
+export resolve_one_to_many_contact, search_one_to_many_mortar_contact
+export mortar_contact_gap_geometry, mortar_contact_gap_supermesh, default_intersection_overlap_evaluator
+export BlockMatrix, BlockVector, block_matrix, block_vector, block_sizes, block_ranges, assemble_blocks
+export ContactOperators, ContactBodySpace, PenaltyContactPairSpec, ConstraintContactPairSpec
+export OneToManyContactPair, OneToManyContact, penalty_contact_operators, constraint_contact_operators
+export zero_contact_operators, filter_one_to_many_contact
+export assemble_contact_penalty_operators, assemble_contact_constraint_operators, assemble_one_to_many_contact, CoupledSystemBuilder
+export register_block!, add_structural_block!, add_structural_rhs!, add_contact!, build_system, solve_system, split_solution, build_and_solve
+
+end
