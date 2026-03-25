@@ -110,6 +110,19 @@ function _split_2_blocks(b, sizes::NTuple{2,Int})
   return (b1=b[i1], b2=b[i2])
 end
 
+function _contact_field_sizes(X, Y)
+  length(X) == 2 || throw(ArgumentError("contact block assembly currently expects exactly 2 trial fields, got $(length(X))"))
+  length(Y) == 2 || throw(ArgumentError("contact block assembly currently expects exactly 2 test fields, got $(length(Y))"))
+  row_sizes = (num_free_dofs(Y[1]), num_free_dofs(Y[2]))
+  col_sizes = (num_free_dofs(X[1]), num_free_dofs(X[2]))
+  return (; row_sizes, col_sizes)
+end
+
+function _contact_vector_sizes(Y)
+  length(Y) == 2 || throw(ArgumentError("contact block vector assembly currently expects exactly 2 test fields, got $(length(Y))"))
+  return (num_free_dofs(Y[1]), num_free_dofs(Y[2]))
+end
+
 function _contact_weight_cf(weight, Γ, dΓ)
   weight isa Number && return weight
   return weight
@@ -172,10 +185,51 @@ function assemble_contact_blocks(form::Function, U1, V1, U2, V2, Γ, dΓ; params
   X = MultiFieldFESpace([U1, U2])
   Y = MultiFieldFESpace([V1, V2])
   coupled_form((u1, u2), (v1, v2)) = ∫(form(u1, u2, v1, v2, nΓ, params)) * dΓ
-  K = assemble_matrix(coupled_form, X, Y)
-  row_sizes = (num_free_dofs(V1), num_free_dofs(V2))
-  col_sizes = (num_free_dofs(U1), num_free_dofs(U2))
-  return _split_2x2_blocks(K, row_sizes, col_sizes)
+  return assemble_contact_blocks(coupled_form, X, Y)
+end
+
+"""
+    assemble_contact_blocks(form, X, Y)
+
+Assembles a Gridap-style two-field bilinear form `form((u1,u2),(v1,v2))` on
+`X` and `Y`, then splits the result into `(K11, K12, K21, K22)`.
+"""
+function assemble_contact_blocks(form::Function, X::MultiFieldFESpace, Y::MultiFieldFESpace)
+  K = assemble_contact_matrix(form, X, Y)
+  sizes = _contact_field_sizes(X, Y)
+  return _split_2x2_blocks(K, sizes.row_sizes, sizes.col_sizes)
+end
+
+"""
+    assemble_contact_matrix(form, U1, V1, U2, V2, Γ, dΓ; params=nothing, nΓ=get_normal_vector(Γ))
+
+Assembles a two-body contact bilinear form on `[U1,U2] x [V1,V2]` and returns
+its full coupled matrix.
+"""
+function assemble_contact_matrix(form::Function, U1, V1, U2, V2, Γ, dΓ; params=nothing, nΓ=get_normal_vector(Γ))
+  X = MultiFieldFESpace([U1, U2])
+  Y = MultiFieldFESpace([V1, V2])
+  coupled_form((u1, u2), (v1, v2)) = ∫(form(u1, u2, v1, v2, nΓ, params)) * dΓ
+  return assemble_contact_matrix(coupled_form, X, Y)
+end
+
+"""
+    assemble_contact_matrix(form, X, Y)
+
+Assembles a Gridap-style two-field bilinear form `form((u1,u2),(v1,v2))` on
+`X` and `Y` and returns the full coupled matrix.
+"""
+function assemble_contact_matrix(form::Function, X::MultiFieldFESpace, Y::MultiFieldFESpace)
+  try
+    return assemble_matrix(form, X, Y)
+  catch err
+    if err isa AssertionError && occursin("same background discrete model", sprint(showerror, err))
+      throw(ArgumentError(
+        "current Nitsche contact assembly requires all fields to share the same background discrete model; nonmatching or separate-model Nitsche contact assembly is not implemented yet"
+      ))
+    end
+    rethrow(err)
+  end
 end
 
 """
@@ -231,7 +285,28 @@ full coupled right-hand side vector.
 function assemble_contact_vector(form::Function, V1, V2, Γ, dΓ; params=nothing, nΓ=get_normal_vector(Γ))
   Y = MultiFieldFESpace([V1, V2])
   coupled_form((v1, v2)) = ∫(form(v1, v2, nΓ, params)) * dΓ
-  return assemble_vector(coupled_form, Y)
+  return assemble_contact_vector(coupled_form, Y)
+end
+
+"""
+    assemble_contact_vector(form, Y)
+
+Assembles a Gridap-style two-field linear form `form((v1,v2))` on `Y` and
+returns the full coupled vector.
+"""
+function assemble_contact_vector(form::Function, Y::MultiFieldFESpace)
+  return assemble_vector(form, Y)
+end
+
+"""
+    assemble_contact_block_vector(form, Y)
+
+Assembles a Gridap-style two-field linear form `form((v1,v2))` on `Y` and
+returns the split block vectors `(b1, b2)`.
+"""
+function assemble_contact_block_vector(form::Function, Y::MultiFieldFESpace)
+  b = assemble_contact_vector(form, Y)
+  return _split_2_blocks(b, _contact_vector_sizes(Y))
 end
 
 """

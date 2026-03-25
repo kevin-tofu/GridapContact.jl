@@ -32,7 +32,10 @@ export update_mortar_contact_multiplier, mortar_contact_active_set, mortar_al_st
 export resolve_one_to_many_contact, search_one_to_many_mortar_contact
 export mortar_contact_gap_geometry, mortar_contact_gap_supermesh, default_intersection_overlap_evaluator
 export BlockMatrix, BlockVector, block_matrix, block_vector, block_sizes, block_ranges, assemble_blocks
-export ContactOperators, ContactBodySpace, PenaltyContactPairSpec, ConstraintContactPairSpec
+export ContactOperators, ContactBodySpace, ContactSide, ContactPair, ContactGroup, ContactSideSpec, ContactPairSpec, ContactGroupSpec, PenaltyContactPairSpec, ConstraintContactPairSpec
+export contact_side, contact_pair, contact_group
+export PreparedContactPair, PreparedContactGroup, prepare, initialize_contact_state
+export PenaltyContactContribution, MultiplierContactContribution, GroupedContactContribution, ContactGroupState, assemble_contact, update_contact_state
 export OneToManyContactPair, OneToManyContact, penalty_contact_operators, constraint_contact_operators
 export zero_contact_operators, filter_one_to_many_contact
 export assemble_contact_penalty_operators, assemble_contact_constraint_operators, assemble_one_to_many_contact, CoupledSystemBuilder

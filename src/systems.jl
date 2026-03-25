@@ -11,6 +11,71 @@ struct ContactBodySpace
   V
 end
 
+struct ContactSide
+  name::Symbol
+  U
+  V
+  facets
+  role::Symbol
+
+  function ContactSide(name::Symbol, U, V, facets; role::Symbol)
+    role in (:master, :slave) || throw(ArgumentError("contact side role must be :master or :slave, got $role"))
+    return new(name, U, V, facets, role)
+  end
+end
+
+contact_side(name::Symbol, U, V, facets; role::Symbol) = ContactSide(name, U, V, facets; role=role)
+const ContactSideSpec = ContactSide
+
+struct ContactPair
+  name::Symbol
+  master::ContactSide
+  slave::ContactSide
+  method::Symbol
+  gap
+  multiplier
+  geometry
+
+  function ContactPair(
+    ;
+    name::Symbol,
+    master::ContactSide,
+    slave::ContactSide,
+    method::Symbol,
+    gap=0.0,
+    multiplier=nothing,
+    geometry=nothing,
+  )
+    method in (:penalty, :multiplier) || throw(ArgumentError("contact pair method must be :penalty or :multiplier, got $method"))
+    master.role == :master || throw(ArgumentError("contact pair master side must have role=:master"))
+    slave.role == :slave || throw(ArgumentError("contact pair slave side must have role=:slave"))
+    return new(name, master, slave, method, gap, multiplier, geometry)
+  end
+end
+
+contact_pair(; name::Symbol, master::ContactSide, slave::ContactSide, method::Symbol, gap=0.0, multiplier=nothing, geometry=nothing) =
+  ContactPair(; name=name, master=master, slave=slave, method=method, gap=gap, multiplier=multiplier, geometry=geometry)
+const ContactPairSpec = ContactPair
+
+struct ContactGroup
+  name::Symbol
+  pairs::Vector{ContactPair}
+  resolution::Symbol
+
+  function ContactGroup(name::Symbol, pairs::AbstractVector{<:ContactPair}; resolution::Symbol=:independent)
+    resolution in (:independent, :one_to_many) || throw(ArgumentError("contact group resolution must be :independent or :one_to_many, got $resolution"))
+    for pair in pairs
+      pair.master.role == :master || throw(ArgumentError("contact group pair $(pair.name) has a non-master master side"))
+      pair.slave.role == :slave || throw(ArgumentError("contact group pair $(pair.name) has a non-slave slave side"))
+    end
+    return new(name, collect(pairs), resolution)
+  end
+end
+
+contact_group(name::Symbol, pairs::AbstractVector{<:ContactPair}; resolution::Symbol=:independent) =
+  ContactGroup(name, pairs; resolution=resolution)
+const ContactGroupSpec = ContactGroup
+
 struct PenaltyContactPairSpec
   master::ContactBodySpace
   Γ
@@ -210,6 +275,300 @@ function assemble_contact_constraint_operators(a::MortarAssembler, U_master, V_m
   return constraint_contact_operators(Kmm, Kms, Ksm, Kss, Kmλ, Ksλ, Kλm, Kλs, Kλλ; rm=rm, rs=rs, rλ=rλ)
 end
 
+struct PenaltyContactContribution
+  pair::ContactPair
+  ops::ContactOperators
+  state
+end
+
+struct MultiplierContactContribution
+  pair::ContactPair
+  ops::ContactOperators
+  multiplier::Symbol
+  state
+end
+
+struct GroupedContactContribution
+  group::ContactGroup
+  contributions::Vector
+  resolution
+  state
+end
+
+struct ContactGroupState
+  pair_states::Vector
+  resolution
+end
+
+struct PreparedContactPair
+  pair::ContactPair
+  geometry
+end
+
+struct PreparedContactGroup
+  group::ContactGroup
+  pairs::Vector{PreparedContactPair}
+end
+
+function _pair_input(data, i::Integer)
+  if hasproperty(data, :pair_data)
+    return getproperty(data, :pair_data)[i]
+  elseif data isa AbstractVector
+    return data[i]
+  end
+  return data
+end
+
+function _previous_pair_state(state, i::Integer)
+  if isnothing(state)
+    return nothing
+  elseif hasproperty(state, :pair_states)
+    return getproperty(state, :pair_states)[i]
+  elseif state isa AbstractVector
+    return state[i]
+  end
+  return state
+end
+
+function _initial_multiplier_vector(pair::ContactPair, previous)
+  if !isnothing(previous) && hasproperty(previous, :λ)
+    return getproperty(previous, :λ)
+  end
+  mult = _contact_multiplier_data(pair)
+  return zeros(num_free_dofs(mult.N))
+end
+
+function _update_pair_contact_state(pair::ContactPair, previous, input, assembler; lower=0.0, tol=0.0)
+  if pair.method == :penalty
+    gap = isnothing(input) ? pair.gap : (hasproperty(input, :gap) ? getproperty(input, :gap) : pair.gap)
+    active = isnothing(input) ? (isnothing(previous) ? nothing : getproperty(previous, :active)) : (hasproperty(input, :active) ? getproperty(input, :active) : (isnothing(previous) ? nothing : getproperty(previous, :active)))
+    return (; gap, active)
+  elseif pair.method == :multiplier
+    mult = _contact_multiplier_data(pair)
+    geo = _contact_geometry_source(pair)
+    hasproperty(input, :uh_slave) || throw(ArgumentError("contact state input for pair $(pair.name) requires uh_slave"))
+    hasproperty(input, :uh_master) || throw(ArgumentError("contact state input for pair $(pair.name) requires uh_master"))
+    λ = _initial_multiplier_vector(pair, previous)
+    return update_mortar_al_state(
+      assembler,
+      λ,
+      getproperty(input, :uh_slave),
+      getproperty(input, :uh_master),
+      mult.M,
+      mult.N,
+      geo.Γ,
+      geo.dΓ;
+      gap=pair.gap,
+      lower=lower,
+      tol=tol,
+    )
+  end
+  throw(ArgumentError("unsupported contact method $(pair.method)"))
+end
+
+function update_contact_state(prepared::PreparedContactPair, old_state, data; assembler, lower=0.0, tol=0.0)
+  return _update_pair_contact_state(_prepared_pair_spec(prepared), old_state, data, assembler; lower=lower, tol=tol)
+end
+
+function update_contact_state(prepared::PreparedContactGroup, old_state, data; assembler, lower=0.0, tol=0.0, strategy::Symbol=:max_gap)
+  return update_contact_state(_prepared_group_spec(prepared), old_state, data; assembler=assembler, lower=lower, tol=tol, strategy=strategy)
+end
+
+function update_contact_state(
+  group::ContactGroup,
+  old_state,
+  data;
+  assembler,
+  lower=0.0,
+  tol=0.0,
+  strategy::Symbol=:max_gap,
+)
+  pair_states = Any[
+    _update_pair_contact_state(
+      pair,
+      _previous_pair_state(old_state, i),
+      _pair_input(data, i),
+      assembler;
+      lower=lower,
+      tol=tol,
+    )
+    for (i, pair) in pairs(group.pairs)
+  ]
+
+  resolution = nothing
+  if group.resolution == :one_to_many && !isempty(pair_states) && all(!isnothing, pair_states) && all(state -> hasproperty(state, :λ), pair_states)
+    resolution = resolve_one_to_many_contact(pair_states; strategy=strategy, tol=tol)
+    pair_states = Any[resolution.states...]
+  end
+  return ContactGroupState(pair_states, resolution)
+end
+
+function _contact_geometry_source(pair::ContactPair)
+  source = isnothing(pair.geometry) ? pair.master.facets : pair.geometry
+  hasproperty(source, :Γ) || throw(ArgumentError("contact pair $(pair.name) geometry must provide Γ"))
+  hasproperty(source, :dΓ) || throw(ArgumentError("contact pair $(pair.name) geometry must provide dΓ"))
+  return source
+end
+
+function _contact_multiplier_data(pair::ContactPair)
+  isnothing(pair.multiplier) && throw(ArgumentError("multiplier contact pair $(pair.name) requires multiplier data"))
+  data = pair.multiplier
+  hasproperty(data, :M) || throw(ArgumentError("multiplier contact pair $(pair.name) requires multiplier.M"))
+  hasproperty(data, :N) || throw(ArgumentError("multiplier contact pair $(pair.name) requires multiplier.N"))
+  block = hasproperty(data, :block) ? getproperty(data, :block) : Symbol(pair.name, :_lambda)
+  return (; M=getproperty(data, :M), N=getproperty(data, :N), block)
+end
+
+_pair_contribution_state(state, i::Integer) = hasproperty(state, :pair_states) ? getproperty(state, :pair_states)[i] : (state isa AbstractVector ? state[i] : state)
+
+function prepare(pair::ContactPair; geometry=nothing)
+  source = isnothing(geometry) ? _contact_geometry_source(pair) : geometry
+  return PreparedContactPair(pair, source)
+end
+
+function prepare(group::ContactGroup; geometries=nothing)
+  prepared_pairs = PreparedContactPair[]
+  if isnothing(geometries)
+    for pair in group.pairs
+      push!(prepared_pairs, prepare(pair))
+    end
+  elseif geometries isa AbstractVector
+    length(geometries) == length(group.pairs) || throw(ArgumentError("geometries must match the number of contact pairs"))
+    for (i, pair) in pairs(group.pairs)
+      push!(prepared_pairs, prepare(pair; geometry=geometries[i]))
+    end
+  else
+    throw(ArgumentError("geometries must be nothing or a vector matching the number of contact pairs"))
+  end
+  return PreparedContactGroup(group, prepared_pairs)
+end
+
+function initialize_contact_state(::PreparedContactPair)
+  return nothing
+end
+
+function initialize_contact_state(prepared::PreparedContactGroup)
+  return ContactGroupState(Any[nothing for _ in prepared.pairs], nothing)
+end
+
+function _prepared_pair_spec(prepared::PreparedContactPair)
+  pair = prepared.pair
+  return ContactPair(
+    ;
+    name=pair.name,
+    master=pair.master,
+    slave=pair.slave,
+    method=pair.method,
+    gap=pair.gap,
+    multiplier=pair.multiplier,
+    geometry=prepared.geometry,
+  )
+end
+
+function _prepared_group_spec(prepared::PreparedContactGroup)
+  pairs = ContactPair[_prepared_pair_spec(item) for item in prepared.pairs]
+  return ContactGroup(prepared.group.name, pairs; resolution=prepared.group.resolution)
+end
+
+function _assemble_pair_contact(pair::ContactPair, assemblers; state=nothing)
+  geo = _contact_geometry_source(pair)
+  if pair.method == :penalty
+    asm = getproperty(assemblers, :penalty)
+    ops = assemble_contact_penalty_operators(
+      asm,
+      pair.master.U,
+      pair.master.V,
+      pair.slave.U,
+      pair.slave.V,
+      geo.Γ,
+      geo.dΓ;
+      g=pair.gap,
+    )
+    return PenaltyContactContribution(pair, ops, state)
+  elseif pair.method == :multiplier
+    asm = getproperty(assemblers, :multiplier)
+    mult = _contact_multiplier_data(pair)
+    ops = assemble_contact_constraint_operators(
+      asm,
+      pair.master.U,
+      pair.master.V,
+      pair.slave.U,
+      pair.slave.V,
+      mult.M,
+      mult.N,
+      geo.Γ,
+      geo.dΓ;
+      g=pair.gap,
+    )
+    return MultiplierContactContribution(pair, ops, mult.block, state)
+  end
+  throw(ArgumentError("unsupported contact method $(pair.method)"))
+end
+
+function _assemble_one_to_many_group(group::ContactGroup, assemblers; state=nothing)
+  isempty(group.pairs) && return GroupedContactContribution(group, Any[], group.resolution, state)
+  slave = first(group.pairs).slave
+  all(pair -> pair.slave.name == slave.name, group.pairs) ||
+    throw(ArgumentError("resolution=:one_to_many requires all pairs to share the same slave side name"))
+  methods = unique(pair.method for pair in group.pairs)
+  length(methods) == 1 || throw(ArgumentError("resolution=:one_to_many currently requires a homogeneous contact method"))
+  method = only(methods)
+  slave_body = ContactBodySpace(slave.name, slave.U, slave.V)
+
+  if method == :penalty
+    asm = getproperty(assemblers, :penalty)
+    master_specs = PenaltyContactPairSpec[]
+    for pair in group.pairs
+      geo = _contact_geometry_source(pair)
+      master_body = ContactBodySpace(pair.master.name, pair.master.U, pair.master.V)
+      push!(master_specs, PenaltyContactPairSpec(master_body, geo.Γ, geo.dΓ; g=pair.gap))
+    end
+    assembled = assemble_one_to_many_contact(asm, slave_body, master_specs)
+    contributions = Any[
+      PenaltyContactContribution(group.pairs[i], assembled.pairs[i].ops, _pair_contribution_state(state, i))
+      for i in eachindex(group.pairs)
+    ]
+    return GroupedContactContribution(group, contributions, assembled, state)
+  elseif method == :multiplier
+    asm = getproperty(assemblers, :multiplier)
+    master_specs = ConstraintContactPairSpec[]
+    for pair in group.pairs
+      geo = _contact_geometry_source(pair)
+      mult = _contact_multiplier_data(pair)
+      master_body = ContactBodySpace(pair.master.name, pair.master.U, pair.master.V)
+      push!(master_specs, ConstraintContactPairSpec(master_body, mult.block, mult.M, mult.N, geo.Γ, geo.dΓ; g=pair.gap))
+    end
+    assembled = assemble_one_to_many_contact(asm, slave_body, master_specs)
+    contributions = Any[
+      MultiplierContactContribution(group.pairs[i], assembled.pairs[i].ops, assembled.pairs[i].multiplier, _pair_contribution_state(state, i))
+      for i in eachindex(group.pairs)
+    ]
+    return GroupedContactContribution(group, contributions, assembled, state)
+  end
+  throw(ArgumentError("unsupported contact method $method"))
+end
+
+function assemble_contact(prepared::PreparedContactPair, assemblers; state=nothing)
+  return _assemble_pair_contact(_prepared_pair_spec(prepared), assemblers; state=state)
+end
+
+function assemble_contact(prepared::PreparedContactGroup, assemblers; state=nothing)
+  return assemble_contact(_prepared_group_spec(prepared), assemblers; state=state)
+end
+
+function assemble_contact(group::ContactGroup, assemblers; state=nothing)
+  if group.resolution == :one_to_many
+    return _assemble_one_to_many_group(group, assemblers; state=state)
+  elseif group.resolution == :independent
+    contributions = Any[
+      _assemble_pair_contact(pair, assemblers; state=_pair_contribution_state(state, i))
+      for (i, pair) in pairs(group.pairs)
+    ]
+    return GroupedContactContribution(group, contributions, nothing, state)
+  end
+  throw(ArgumentError("unsupported contact group resolution $(group.resolution)"))
+end
+
 mutable struct CoupledSystemBuilder
   order::Vector{Symbol}
   sizes::Dict{Symbol,Int}
@@ -257,6 +616,21 @@ end
 function add_contact!(builder::CoupledSystemBuilder, spec::OneToManyContact)
   for pair in spec.pairs
     add_contact!(builder, pair.ops; master=pair.master, slave=spec.slave, multiplier=pair.multiplier)
+  end
+  return builder
+end
+
+function add_contact!(builder::CoupledSystemBuilder, contrib::PenaltyContactContribution)
+  return add_contact!(builder, contrib.ops; master=contrib.pair.master.name, slave=contrib.pair.slave.name)
+end
+
+function add_contact!(builder::CoupledSystemBuilder, contrib::MultiplierContactContribution)
+  return add_contact!(builder, contrib.ops; master=contrib.pair.master.name, slave=contrib.pair.slave.name, multiplier=contrib.multiplier)
+end
+
+function add_contact!(builder::CoupledSystemBuilder, contrib::GroupedContactContribution)
+  for item in contrib.contributions
+    add_contact!(builder, item)
   end
   return builder
 end
